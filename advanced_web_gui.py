@@ -3,8 +3,10 @@ import serial.tools.list_ports
 import threading
 import time
 import json
+import atexit
 from flask import Flask, render_template_string, request
 from flask_sock import Sock
+from data.data_logger import DataLogger
 
 # --- Configuration ---
 # This list finds your RECEIVER Arduino (Uno, Nano, etc.)
@@ -35,8 +37,30 @@ global_status = {
 }
 data_lock = threading.Lock()
 global_clients = []
+data_logger = None
 
 # --- Part 1: Serial Reader Thread ---
+
+def parse_slugsight_csv(csv_string: str) -> dict or None:
+    """
+    Parses a SlugSight CSV string into a dictionary of telemetry data.
+    """
+    values = csv_string.split(',')
+    if len(values) != len(DATA_LABELS):
+        return None  # Malformed packet
+
+    try:
+        telemetry = {}
+        for i, label in enumerate(DATA_LABELS):
+            value_str = values[i]
+            if label in ["GPS Fix", "GPS Sats"]:
+                telemetry[label] = int(value_str)
+            else:
+                telemetry[label] = float(value_str)
+        return telemetry
+    except ValueError:
+        return None  # Error converting to float/int
+
 
 def find_arduino_port():
     """Finds the GCS Receiver Arduino port."""
@@ -68,22 +92,27 @@ def serial_reader_thread(port):
                         if not line_str:
                             continue
 
-                        values = line_str.split(',')
-
-                        payload = None
-                        with data_lock:
-                            global_status["arduino_connected"] = True
+                        # --- NEW: Use the robust parser ---
+                        parsed_telemetry = parse_slugsight_csv(line_str)
                         
-                            # Check against the NEW 18-point contract
-                            if len(values) == len(DATA_LABELS):
-                                for i, label in enumerate(DATA_LABELS):
-                                    global_data[label] = values[i]
-                            
-                            payload = json.dumps({
-                                "type": "update",
-                                "status": global_status,
-                                "data": global_data
-                            })
+                        if parsed_telemetry:
+                            payload = None
+                            with data_lock:
+                                global_status["arduino_connected"] = True
+
+                                # Update global_data with the parsed and typed values
+                                for key, value in parsed_telemetry.items():
+                                    global_data[key] = value
+
+                                # --- Log Data ---
+                                if data_logger:
+                                    data_logger.write(global_data)
+
+                                payload = json.dumps({
+                                    "type": "update",
+                                    "status": global_status,
+                                    "data": global_data
+                                })
 
                         # Push data to all clients
                         if payload:
@@ -849,7 +878,15 @@ def ws(ws):
         print("Client removed from list.")
 
 if __name__ == "__main__":
-    # 1. Find the GCS Receiver Arduino
+    # 1. Initialize Data Logger
+    try:
+        data_logger = DataLogger(config={})  # Use default config
+        atexit.register(data_logger.close)
+        print(f"Logging flight data to: {data_logger.get_current_file()}")
+    except Exception as e:
+        print(f"Error initializing data logger: {e}")
+
+    # 2. Find the GCS Receiver Arduino
     arduino_port = find_arduino_port()
     if not arduino_port:
         print("Error: Could not find a GCS Receiver Arduino.")
@@ -860,11 +897,11 @@ if __name__ == "__main__":
         with data_lock:
             global_status["port"] = arduino_port
         
-        # 2. Start the serial reader thread
+        # 3. Start the serial reader thread
         reader = threading.Thread(target=serial_reader_thread, args=(arduino_port,), daemon=True)
         reader.start()
 
-    # 3. Start the Flask web server
+    # 4. Start the Flask web server
     print("\n--- SlugSight Ground Station Server (v10) ---")
     print(f"Open this URL in your browser: http://127.0.0.1:5000")
     print("---------------------------------------------")
